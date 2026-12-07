@@ -14,6 +14,7 @@ from rag_utils import retrieve, rag
 
 EMBED_MODEL = "HarishMaths/Hotel-Policy-Embedding"
 VECTORSTORE_PATH = "faiss_index"
+MAX_K = 20  # upper limit on chunks per request, to keep the prompt and response small
 
 
 # ---------------------------------------------------------
@@ -48,6 +49,53 @@ print(f"Vectors stored: {vectorstore.index.ntotal}")
 
 
 # ---------------------------------------------------------
+# Request validation
+# ---------------------------------------------------------
+
+def parse_request(need_llm_params=False):
+    """
+    Reads the JSON body and checks it before any work is done.
+    Raises ValueError with a clear message if the input is invalid,
+    which the endpoints turn into a 400 Bad Request.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ValueError("Request body must be JSON, e.g. {\"query\": \"...\", \"k\": 5}")
+
+    query = data.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("'query' is required and must be a non-empty string")
+
+    k = data.get("k", 5)
+    if not isinstance(k, int) or not 1 <= k <= MAX_K:
+        raise ValueError(f"'k' must be a whole number between 1 and {MAX_K}")
+
+    params = {"query": query.strip(), "k": k}
+
+    if need_llm_params:
+        params["model_name"] = data.get("model_name", "gpt-4o-mini")
+        params["temperature"] = float(data.get("temperature", 0.0))
+        params["top_p"] = float(data.get("top_p", 1.0))
+        params["max_tokens"] = int(data.get("max_tokens", 512))
+
+    return params
+
+
+# ---------------------------------------------------------
+# Error handlers: always reply in JSON, never with an HTML error page
+# ---------------------------------------------------------
+
+@rag_api.errorhandler(404)
+def not_found(error):
+    return jsonify({"error": "Endpoint not found"}), 404
+
+
+@rag_api.errorhandler(405)
+def method_not_allowed(error):
+    return jsonify({"error": "Method not allowed. Use POST with a JSON body"}), 405
+
+
+# ---------------------------------------------------------
 # Default route
 # ---------------------------------------------------------
 
@@ -55,6 +103,7 @@ print(f"Vectors stored: {vectorstore.index.ntotal}")
 def home():
     """
     Handles GET requests to the root URL.
+    Also works as a simple health check for the deployment.
     """
     return "Welcome to the Aurora Stay RAG API!"
 
@@ -76,26 +125,29 @@ def relevant_chunks():
 
     Returns the top-k relevant chunks retrieved from
     the vector store.
+    Errors: 400 for invalid input, 500 if retrieval fails.
     """
 
-    # Get JSON data from request body
-    data = request.get_json()
-
-    # Extract parameters
-    query = data["query"]
-    k = data.get("k", 5)
+    # Validate the request body
+    try:
+        params = parse_request()
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
 
     # Retrieve relevant chunks
-    chunks = retrieve(
-        query=query,
-        k=k,
-        vectorstore=vectorstore
-    )
+    try:
+        chunks = retrieve(
+            query=params["query"],
+            k=params["k"],
+            vectorstore=vectorstore
+        )
+    except Exception as e:
+        return jsonify({"error": f"Retrieval failed: {e}"}), 500
 
     # Return the retrieved chunks
     return jsonify({
-        "query": query,
-        "k": k,
+        "query": params["query"],
+        "k": params["k"],
         "relevant_chunks": chunks
     })
 
@@ -121,38 +173,24 @@ def answer_with_relevant_chunks():
 
     Returns both the generated answer and the relevant
     chunks used to generate the answer.
+    Errors: 400 for invalid input, 500 if retrieval or the LLM call fails.
     """
 
-    # Get JSON data from request body
-    data = request.get_json()
-
-    # Extract parameters
-    query = data["query"]
-    k = data.get("k", 5)
-    model_name = data.get("model_name", "gpt-4o-mini")
-    temperature = data.get("temperature", 0.0)
-    top_p = data.get("top_p", 1.0)
-    max_tokens = data.get("max_tokens", 512)
+    # Validate the request body
+    try:
+        params = parse_request(need_llm_params=True)
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
 
     # Run the complete RAG pipeline
-    answer, chunks = rag(
-        query=query,
-        k=k,
-        model_name=model_name,
-        temperature=temperature,
-        top_p=top_p,
-        max_tokens=max_tokens,
-        vectorstore=vectorstore
-    )
+    try:
+        answer, chunks = rag(vectorstore=vectorstore, **params)
+    except Exception as e:
+        return jsonify({"error": f"RAG pipeline failed: {e}"}), 500
 
     # Return answer, chunks, and parameters used
     return jsonify({
-        "query": query,
-        "k": k,
-        "model_name": model_name,
-        "temperature": temperature,
-        "top_p": top_p,
-        "max_tokens": max_tokens,
+        **params,
         "relevant_chunks": chunks,
         "answer": answer
     })
@@ -178,29 +216,20 @@ def answer():
     }
 
     Returns only the generated answer.
+    Errors: 400 for invalid input, 500 if retrieval or the LLM call fails.
     """
 
-    # Get JSON data from request body
-    data = request.get_json()
-
-    # Extract parameters
-    query = data["query"]
-    k = data.get("k", 5)
-    model_name = data.get("model_name", "gpt-4o-mini")
-    temperature = data.get("temperature", 0.0)
-    top_p = data.get("top_p", 1.0)
-    max_tokens = data.get("max_tokens", 512)
+    # Validate the request body
+    try:
+        params = parse_request(need_llm_params=True)
+    except (ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
 
     # Run the complete RAG pipeline
-    generated_answer, _ = rag(
-        query=query,
-        k=k,
-        model_name=model_name,
-        temperature=temperature,
-        top_p=top_p,
-        max_tokens=max_tokens,
-        vectorstore=vectorstore
-    )
+    try:
+        generated_answer, _ = rag(vectorstore=vectorstore, **params)
+    except Exception as e:
+        return jsonify({"error": f"RAG pipeline failed: {e}"}), 500
 
     # Return only the answer
     return jsonify({
